@@ -690,6 +690,35 @@ class DataParallelPPOActor(BasePPOActor):
 
         return log_probs, entropys, output_kl_inputs
 
+    def compute_analysis_signals(self, micro_batches, temperature, kl_topk_k):
+        """One forward returning per-token (log_probs, entropys, topk_indices, topk_logprobs).
+
+        Reuses _forward_micro_batch_with_logits. topk_logprobs = logits_k - logsumexp.
+        """
+        import itertools
+        from verl.utils.analysis_signals import topk_logprobs_from_logits_k
+
+        log_probs_lst, entropy_list, topk_idx_list, topk_lp_list = [], [], [], []
+        for micro_batch in micro_batches:
+            with torch.no_grad():
+                entropy, log_probs, kl_inputs = self._forward_micro_batch_with_logits(
+                    micro_batch, temperature=temperature, kl_topk_k=kl_topk_k
+                )
+            logits_k = kl_inputs["logits_k"]
+            logsumexp = kl_inputs["logsumexp"]
+            topk_indices = kl_inputs["topk_indices"]
+            topk_logprobs = topk_logprobs_from_logits_k(logits_k, logsumexp)
+            log_probs_lst.append(log_probs)
+            entropy_list.append(entropy)
+            topk_idx_list.append(topk_indices)
+            topk_lp_list.append(topk_logprobs)
+        return (
+            torch.concat(log_probs_lst, dim=0),
+            torch.concat(entropy_list, dim=0),
+            torch.concat(topk_idx_list, dim=0),
+            torch.concat(topk_lp_list, dim=0),
+        )
+
     @GPUMemoryLogger(role="dp actor", logger=logger)
     def compute_log_prob_at_indices(self, data: DataProto, topk_indices: torch.Tensor) -> tuple:
         """Compute log probability and gather logits at provided top-k indices.
