@@ -695,9 +695,9 @@ class DataParallelPPOActor(BasePPOActor):
 
         Reuses _forward_micro_batch_with_logits. topk_logprobs = logits_k - logsumexp.
         """
-        import itertools
         from verl.utils.analysis_signals import topk_logprobs_from_logits_k
 
+        self.actor_module.eval()
         log_probs_lst, entropy_list, topk_idx_list, topk_lp_list = [], [], [], []
         for micro_batch in micro_batches:
             with torch.no_grad():
