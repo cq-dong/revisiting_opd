@@ -10,12 +10,13 @@
 
 ## Spec refinement (需用户确认,默认采用)
 
-Spec §9 说"ALFWorld 多轮轨迹把多步 response token 拼接后统一切片"。这对真正的多轮生成不精确(第 2 轮 prompt 含第 1 轮的 obs+action,response token 不能简单拼接)。本计划改为:**ALFWorld 按轮打分**——每个动作(`<action>...</action>`)作为一个教师打分单元,特权前缀在该 episode 所有轮次间共享;episode 级 correctness(won)附到该 episode 所有轮次上。Math 仍为单轮。这样"教师对学生动作的 logprob"语义更准。
+Spec §9 说"ALFWorld 多轮轨迹把多步 response token 拼接后统一切片"。这对真正的多轮生成不精确(第 2 轮 prompt 含第 1 轮的 obs+action,response token 不能简单拼接)。本计划改为:**ALFWorld 按轮打分**——每一轮学生生成的完整 `response`(含 `<think>` 推理 + `<action>` 动作,即该轮学生全部输出 token)作为一个教师打分单元;环境返回的 observation 不打分(见 Global Constraints)。特权前缀在该 episode 所有轮次间共享;episode 级 correctness(won)附到该 episode 所有轮次上。Math 仍为单轮。
 
 ## Global Constraints
 
 - 不做训练 / PPO update / critic / 梯度。`analysis_only` 模式只采集。
 - 教师 forced-decode 前向:**特权前缀 token 拼在学生 prompt 之前,学生 response token 不变**,保证逐 token 对齐。
+- **只对学生生成的输出(`responses` 段)打分**:ALFWorld 等多轮环境中,环境返回的 observation 仅作为 prompt 上下文、**不进入教师/学生前向打分范围**;所有逐 token 信号(logprob/topK/熵/交集)只在 `responses` 段提取。observation 不做任何前向。
 - 教师类型 `teacher_type ∈ {strong, self}`;特权 `privileged_context ⊆ {none, answer, success_traj, failure_traj}`,两者正交。
 - per-task 启用:Math = {none, answer, success_traj, failure_traj};ALFWorld = {none, success_traj, failure_traj}(无 answer)。
 - 轨迹特权前缀:Math 含答案行 + 1 条参考轨迹;ALFWorld 仅 1 条参考轨迹(无答案行)。
