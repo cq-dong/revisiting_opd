@@ -35,3 +35,8 @@ def test_alfworld_success_traj_prefix_no_answer():
 
 def test_alfworld_answer_is_na():
     assert build_privileged_prefix("answer", "alfworld", None, None) is None
+
+
+def test_math_answer_with_none_ground_truth_is_na():
+    # answer condition for math with no ground_truth -> None (N/A), not an empty string
+    assert build_privileged_prefix("answer", "math", None, None) is None
