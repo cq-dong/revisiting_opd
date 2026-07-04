@@ -1401,6 +1401,9 @@ class RayPPOTrainer:
         # ---- Stage A2: student own signals (one compute_analysis_signals per turn) ----
         # Self-teacher 'none' reuses this same forward (sanity: teacher==student logprob).
         for tr in all_turn_rows:
+            tuid = tr["traj_uid"]
+            rec = by_traj[tuid]
+            ttype = rec["task_type"]
             s_fields = _student_fields(tr["prompt_ids"], tr["response_ids"])
             sdata = _make_dataproto(s_fields, ttype, K, self.config.rollout.temperature)
             s_out = self.actor_rollout_wg.compute_analysis_signals(sdata)
