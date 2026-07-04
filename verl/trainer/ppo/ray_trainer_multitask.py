@@ -1514,6 +1514,13 @@ class RayPPOTrainer:
         # load checkpoint before doing anything
         self._load_checkpoint()
 
+        # analysis-only mode: capture student/teacher per-token signals and dump
+        # parquet, then exit (no validation, no training). Mirrors val_only's
+        # early-return pattern. Enabled via +analysis.enabled=true.
+        if self.config.get("analysis", {}).get("enabled", False):
+            self.run_analysis()
+            return
+
         # perform validation before training
         # currently, we only support validation using the reward_function.
         if self.val_reward_fn is not None and self.config.trainer.get("val_before_train", True):
