@@ -84,10 +84,15 @@ class MultiTaskRLHFDataset(RLHFDataset):
     def __getitem__(self, item):
         """
         Get item with task_type field included.
-        
+
         Returns:
             dict containing all fields from parent class plus task_type
         """
+        # Coerce numpy scalar indices to native int. SequentialTaskSampler yields
+        # numpy.int64 (indices go through np.array(...)[perm]); newer `datasets`
+        # rejects numpy scalars as keys ("Wrong key type: ... of type numpy.int64").
+        if isinstance(item, np.integer):
+            item = int(item)
         row_dict = super().__getitem__(item)
         
         # Ensure task_type is in the output
@@ -205,7 +210,7 @@ class SequentialTaskSampler(Sampler):
                 try:
                     batch = next(task_batch_iters[task_type])
                     for idx in batch:
-                        yield idx
+                        yield int(idx)
                 except StopIteration:
                     active_tasks.discard(task_type)
     
@@ -274,7 +279,7 @@ class TaskGroupedBatchSampler(Sampler):
                 indices = indices[perm]
             
             for i in range(0, len(indices), self.batch_size):
-                batch = list(indices[i:i + self.batch_size])
+                batch = [int(x) for x in indices[i:i + self.batch_size]]
                 if len(batch) == self.batch_size or not self.drop_last:
                     all_batches.append(batch)
         
