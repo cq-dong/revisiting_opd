@@ -1306,18 +1306,16 @@ class RayPPOTrainer:
                 break
             batch = DataProto.from_single_dict(batch_dict)
 
-            # capture per-row metadata BEFORE env_kwargs is popped by the rollout
+            # capture per-row metadata BEFORE env_kwargs is popped by the rollout.
+            # NOTE: `uid` in the post-rollout batch is a per-question UUID string (not a
+            # row index), so we cannot recover ground_truth from it. Instead we inject
+            # these as non_tensor fields carried through the rollout (they survive
+            # preprocess_batch -> repeat -> gather_rollout_data, like task_type does).
             extra_infos = batch.non_tensor_batch.get("extra_info", [{} for _ in range(len(batch.batch))])
             question_uids = [ei.get("index", i) if isinstance(ei, dict) else i for i, ei in enumerate(extra_infos)]
             task_types = list(batch.non_tensor_batch.get("task_type", ["math"] * len(question_uids)))
             env_kwargs_list = batch.non_tensor_batch.get("env_kwargs", [{} for _ in range(len(question_uids))])
             ground_truths = [ek.get("ground_truth") if isinstance(ek, dict) else None for ek in env_kwargs_list]
-            # map row -> question metadata (rows repeat N times across the group rollout)
-            row_meta = {
-                i: {"question_uid": question_uids[i], "task_type": task_types[i],
-                    "ground_truth": ground_truths[i]}
-                for i in range(len(question_uids))
-            }
 
             # build gen_batch exactly like fit() (pop keys the rollout consumes)
             batch_keys_to_pop = ["input_ids", "attention_mask", "position_ids"]
@@ -1329,6 +1327,11 @@ class RayPPOTrainer:
                                   non_tensor_batch_keys=non_tensor_batch_keys_to_pop)
             gen_batch.meta_info = gen_batch.meta_info or {}
             gen_batch.meta_info["do_sample"] = True
+            # carry question metadata through the rollout (mirrors how task_type is
+            # carried); repeated N times inside multi_turn_loop along with the batch.
+            gen_batch.non_tensor_batch["__analysis_gt__"] = np.array(ground_truths, dtype=object)
+            gen_batch.non_tensor_batch["__analysis_qid__"] = np.array(question_uids, dtype=object)
+            gen_batch.non_tensor_batch["__analysis_ttype__"] = np.array(task_types, dtype=object)
 
             # ---- Stage A: rollout ----
             gen_batch_output = self.traj_collector.multi_turn_loop(
@@ -1345,8 +1348,6 @@ class RayPPOTrainer:
             input_ids_all = gen_batch_output.batch["input_ids"]          # (R, T) full prompt+response
             responses_all = gen_batch_output.batch["responses"]          # (R, L) response tokens
             attn_all = gen_batch_output.batch["attention_mask"]          # (R, T)
-            rollout_log_probs = gen_batch_output.batch.get("rollout_log_probs", None)
-            uids = list(gen_batch_output.non_tensor_batch.get("uid", traj_uids))
 
             # group turn-rows by traj_uid
             per_traj_turns = defaultdict(list)
@@ -1355,18 +1356,15 @@ class RayPPOTrainer:
 
             for tuid, row_idxs in per_traj_turns.items():
                 r0 = row_idxs[0]
-                # recover question metadata from the originating uid (uid ~ row index in gen_batch)
-                # fallback: use the first row's task_type if present in output
-                ttype = gen_batch_output.non_tensor_batch.get("task_type", [None] * len(traj_uids))[r0]
+                # recover question metadata from the carried non_tensor fields
+                # (uid is a UUID string, not a row index — do NOT index row_meta by it).
+                ttype = gen_batch_output.non_tensor_batch.get(
+                    "__analysis_ttype__", gen_batch_output.non_tensor_batch.get("task_type", ["math"] * len(traj_uids))
+                )[r0]
                 if ttype is None:
                     ttype = "math"
-                # ground_truth: match by uid index back to row_meta (uid is the original row id)
-                uid0 = uids[r0]
-                gt = None
-                try:
-                    gt = row_meta[int(uid0)]["ground_truth"]
-                except (KeyError, ValueError, TypeError):
-                    gt = None
+                gt = gen_batch_output.non_tensor_batch.get("__analysis_gt__", [None] * len(traj_uids))[r0]
+                qid = gen_batch_output.non_tensor_batch.get("__analysis_qid__", [str(tuid)] * len(traj_uids))[r0]
                 correctness = int(float(episode_rewards[r0]) > 0.0)
                 # full trajectory text = decoded prompt+response of all turns concatenated
                 full_text_parts = []
@@ -1376,7 +1374,7 @@ class RayPPOTrainer:
                 full_text = "\n---turn---\n".join(full_text_parts)
 
                 rec = by_traj[tuid]
-                rec.update({"question_uid": row_meta.get(int(uids[r0]), {}).get("question_uid", str(tuid)),
+                rec.update({"question_uid": qid,
                             "task_type": ttype, "ground_truth": gt,
                             "correctness": correctness, "full_text": full_text,
                             "turns": []})
