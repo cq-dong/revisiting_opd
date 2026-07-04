@@ -317,3 +317,15 @@ env:
 custom_reward_function:
   path: null
   name: compute_score
+
+# Analysis-only mode (no training). Enable with +analysis.enabled=true on the
+# CLI; see examples/opd/analysis/run_math.sh and run_alfworld.sh.
+# analysis:
+#   enabled: false
+#   teacher_type: self            # strong | self
+#   privileged_context: [none, answer, success_traj, failure_traj]
+#   topk_k: 10
+#   rollout_n: 8                  # trajectories per question (overrides env.rollout.n)
+#   output_dir: ${trainer.default_local_dir}/analysis
+#   max_questions: 20             # set null for full dataset
+#   seed: 42

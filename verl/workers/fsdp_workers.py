@@ -818,6 +818,58 @@ class ActorRolloutRefWorker(Worker):
         return output
 
     @register(dispatch_mode=Dispatch.DP_COMPUTE_PROTO)
+    def compute_analysis_signals(self, data: DataProto) -> DataProto:
+        """Analysis forward (actor path / self-teacher). Returns log_probs, entropys,
+        topk_indices, topk_logprobs over the student response tokens."""
+        data = data.to('cuda')
+
+        assert self._is_rollout
+        if self._is_offload_param:
+            load_fsdp_model_to_gpu(self.actor_module_fsdp)
+
+        data.batch = data.batch.cuda()
+        micro_batch_size = self.config.rollout.log_prob_micro_batch_size_per_gpu
+        data.meta_info['micro_batch_size'] = micro_batch_size
+        data.meta_info['temperature'] = self.config.rollout.temperature
+        data.meta_info['max_token_len'] = self.config.rollout.log_prob_max_token_len_per_gpu
+        data.meta_info['use_dynamic_bsz'] = self.config.rollout.log_prob_use_dynamic_bsz
+        meta_info = {'eos_token_id': self.tokenizer.eos_token_id, 'pad_token_id': self.tokenizer.pad_token_id}
+        data.meta_info.update(meta_info)
+        kl_topk_k = data.meta_info.pop("kl_topk_k")
+        temperature = self.config.rollout.temperature
+
+        select_keys = ["responses", "input_ids", "attention_mask", "position_ids"]
+
+        with self.ulysses_sharding_manager:
+            # NOTE: preprocess_data all-gathers across the SP group first (same as
+            # compute_log_prob_with_logits); only after that do we split into
+            # micro-batches, so dp_actor.compute_analysis_signals never sees a
+            # partial (pre-all-gather) shard when ulysses SP > 1.
+            data = self.ulysses_sharding_manager.preprocess_data(data)
+            batch = data.select(batch_keys=select_keys).batch
+            micro_batches = batch.split(micro_batch_size)
+            mb_list = [{**mb.batch} if isinstance(mb, DataProto) else mb for mb in micro_batches]
+
+            log_probs, entropys, topk_indices, topk_logprobs = self.actor.compute_analysis_signals(
+                micro_batches=mb_list, temperature=temperature, kl_topk_k=kl_topk_k
+            )
+            tensors = {
+                "log_probs": log_probs,
+                "entropys": entropys,
+                "topk_indices": topk_indices,
+                "topk_logprobs": topk_logprobs,
+            }
+            output = DataProto.from_dict(tensors=tensors)
+            output = self.ulysses_sharding_manager.postprocess_data(output)
+
+        output = output.to('cpu')
+
+        if self._is_offload_param:
+            offload_fsdp_model_to_cpu(self.actor_module_fsdp)
+            log_gpu_memory_usage('After compute analysis signals', logger=logger)
+        return output
+
+    @register(dispatch_mode=Dispatch.DP_COMPUTE_PROTO)
     def compute_ref_log_prob_with_logits(self, data: DataProto):
         """Compute ref log prob + logits/logsumexp/topk_indices for memory-efficient KL."""
 

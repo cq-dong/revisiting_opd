@@ -1225,6 +1225,280 @@ class RayPPOTrainer:
         global_balance_stats = log_seqlen_unbalance(seqlen_list=global_seqlen_lst, partitions=global_partition_lst, prefix=logging_prefix)
         metrics.update(global_balance_stats)
 
+    def run_analysis(self):
+        """Analysis-only mode (no training). Captures per-token student & teacher
+        signals under privileged-context conditions and dumps a parquet.
+
+        Stage A: one rollout pass (env.rollout.n = N trajectories/question) via the
+                 existing traj_collector.multi_turn_loop. Each returned row is one
+                 *turn* (math: 1 turn; alfworld: many turns, same traj_uid).
+        Stage B: for each (trajectory-turn, enabled condition), build the teacher
+                 forced-decode input (privileged prefix + student prompt + student
+                 response, response tokens unchanged for per-token alignment) and run
+                 the teacher compute_analysis_signals (self-teacher via actor_rollout_wg,
+                 strong-teacher via ref_policy_wg). Pack per-token logprob/topK+decoded
+                 text/entropy/topK-intersection + correctness into a parquet row.
+
+        NOTE (verl-coupled, statically verified only): field names follow the
+        post-rollout DataProto layout (input_ids = prompt+response, responses =
+        response tokens at tail, attention_mask[:, -response_length:] = response
+        mask, rollout_log_probs present, episode_rewards / success per traj_uid).
+        Real validation requires the GPU/ray env.
+        """
+        from collections import defaultdict
+        import numpy as np
+        import torch
+
+        from verl.utils.analysis_orchestration import (
+            assemble_row,
+            build_teacher_input_for_condition,
+            pack_condition,
+            pack_student_tokens,
+            sample_ref_trajectory,
+            truncate_ref_text,
+        )
+        from verl.utils.analysis_io import write_analysis_parquet
+        from verl.utils.privileged_prefix import applicable_conditions
+        from verl.utils.teacher_input import build_teacher_dataproto_fields
+
+        def _make_dataproto(fields, task_type, k, temperature):
+            """Wrap a build_teacher_dataproto_fields() output into a 1-row DataProto
+            ready for compute_analysis_signals (sets kl_topk_k + temperature)."""
+            tensors = {
+                "input_ids": torch.tensor([fields["input_ids"]], dtype=torch.long),
+                "attention_mask": torch.tensor([fields["attention_mask"]], dtype=torch.long),
+                "position_ids": torch.tensor([fields["position_ids"]], dtype=torch.long),
+                "responses": torch.tensor([fields["responses"]], dtype=torch.long),
+            }
+            return DataProto.from_dict(
+                tensors=tensors,
+                non_tensor_batch={"task_type": [task_type]},
+                meta_info={"kl_topk_k": k, "temperature": temperature},
+            )
+
+        def _student_fields(prompt_ids, response_ids):
+            return build_teacher_dataproto_fields("", prompt_ids, response_ids, tokenizer=None)
+
+        def _rec_full_text(rec):
+            return rec.get("full_text", "")
+
+        cfg = self.config.analysis
+        teacher_type = cfg.teacher_type
+        conds = list(cfg.privileged_context)
+        K = cfg.topk_k
+        N = cfg.rollout_n
+        out_dir = cfg.output_dir
+        seed = cfg.get("seed", 42)
+        max_q = cfg.get("max_questions", None)
+        self.global_steps = 0
+
+        # override group size for the rollout
+        with open_dict(self.config):
+            self.config.env.rollout.n = N
+
+        # traj_uid -> per-trajectory record (for stage-B reference sampling)
+        by_traj = defaultdict(dict)  # traj_uid -> {question_uid, task_type, ground_truth, correctness, full_text, turns:[...]}
+        all_turn_rows = []  # one entry per (trajectory, turn) to be scored
+        n_questions = 0
+
+        for batch_dict in self.train_dataloader:
+            if max_q is not None and n_questions >= max_q:
+                break
+            batch = DataProto.from_single_dict(batch_dict)
+
+            # capture per-row metadata BEFORE env_kwargs is popped by the rollout.
+            # NOTE: `uid` in the post-rollout batch is a per-question UUID string (not a
+            # row index), so we cannot recover ground_truth from it. Instead we inject
+            # these as non_tensor fields carried through the rollout (they survive
+            # preprocess_batch -> repeat -> gather_rollout_data, like task_type does).
+            extra_infos = batch.non_tensor_batch.get("extra_info", [{} for _ in range(len(batch.batch))])
+            question_uids = [ei.get("index", i) if isinstance(ei, dict) else i for i, ei in enumerate(extra_infos)]
+            task_types = list(batch.non_tensor_batch.get("task_type", ["math"] * len(question_uids)))
+            env_kwargs_list = batch.non_tensor_batch.get("env_kwargs", [{} for _ in range(len(question_uids))])
+            ground_truths = [ek.get("ground_truth") if isinstance(ek, dict) else None for ek in env_kwargs_list]
+
+            # build gen_batch exactly like fit() (pop keys the rollout consumes)
+            batch_keys_to_pop = ["input_ids", "attention_mask", "position_ids"]
+            non_tensor_batch_keys_to_pop = ["raw_prompt_ids", "data_source"]
+            for k in ["multi_modal_data", "raw_prompt", "tools_kwargs", "env_kwargs", "task_type"]:
+                if k in batch.non_tensor_batch:
+                    non_tensor_batch_keys_to_pop.append(k)
+            gen_batch = batch.pop(batch_keys=batch_keys_to_pop,
+                                  non_tensor_batch_keys=non_tensor_batch_keys_to_pop)
+            gen_batch.meta_info = gen_batch.meta_info or {}
+            gen_batch.meta_info["do_sample"] = True
+            # carry question metadata through the rollout (mirrors how task_type is
+            # carried); repeated N times inside multi_turn_loop along with the batch.
+            gen_batch.non_tensor_batch["__analysis_gt__"] = np.array(ground_truths, dtype=object)
+            gen_batch.non_tensor_batch["__analysis_qid__"] = np.array(question_uids, dtype=object)
+            gen_batch.non_tensor_batch["__analysis_ttype__"] = np.array(task_types, dtype=object)
+
+            # ---- Stage A: rollout ----
+            gen_batch_output = self.traj_collector.multi_turn_loop(
+                gen_batch=gen_batch,
+                actor_rollout_wg=self.actor_rollout_wg,
+                envs=self.envs,
+                is_train=True,
+            )
+
+            # ---- split gen_batch_output by trajectory (traj_uid) ----
+            traj_uids = list(gen_batch_output.non_tensor_batch["traj_uid"])
+            episode_rewards = gen_batch_output.non_tensor_batch.get("episode_rewards",
+                                                                   np.zeros(len(traj_uids)))
+            input_ids_all = gen_batch_output.batch["input_ids"]          # (R, T) full prompt+response
+            responses_all = gen_batch_output.batch["responses"]          # (R, L) response tokens
+            attn_all = gen_batch_output.batch["attention_mask"]          # (R, T)
+
+            # group turn-rows by traj_uid
+            per_traj_turns = defaultdict(list)
+            for r in range(len(traj_uids)):
+                per_traj_turns[traj_uids[r]].append(r)
+
+            for tuid, row_idxs in per_traj_turns.items():
+                r0 = row_idxs[0]
+                # recover question metadata from the carried non_tensor fields
+                # (uid is a UUID string, not a row index — do NOT index row_meta by it).
+                ttype = gen_batch_output.non_tensor_batch.get(
+                    "__analysis_ttype__", gen_batch_output.non_tensor_batch.get("task_type", ["math"] * len(traj_uids))
+                )[r0]
+                if ttype is None:
+                    ttype = "math"
+                gt = gen_batch_output.non_tensor_batch.get("__analysis_gt__", [None] * len(traj_uids))[r0]
+                qid = gen_batch_output.non_tensor_batch.get("__analysis_qid__", [str(tuid)] * len(traj_uids))[r0]
+                correctness = int(float(episode_rewards[r0]) > 0.0)
+                # full trajectory text = decoded prompt+response of all turns concatenated
+                full_text_parts = []
+                for r in row_idxs:
+                    nonpad = attn_all[r].bool()
+                    full_text_parts.append(self.tokenizer.decode(input_ids_all[r][nonpad], skip_special_tokens=True))
+                full_text = "\n---turn---\n".join(full_text_parts)
+
+                rec = by_traj[tuid]
+                rec.update({"question_uid": qid,
+                            "task_type": ttype, "ground_truth": gt,
+                            "correctness": correctness, "full_text": full_text,
+                            "turns": []})
+                # each turn becomes a scoring unit
+                for turn_i, r in enumerate(row_idxs):
+                    resp = responses_all[r]
+                    resp_window = resp.shape[0]
+                    resp_len = int((attn_all[r][-resp_window:] > 0).sum().item())
+                    # verl uses LEFT padding, so input_ids[r] = [PAD...][prompt][response].
+                    # Strip the left padding from the prompt portion using attention_mask,
+                    # so the teacher forward (built via build_teacher_dataproto_fields with
+                    # all-ones attention_mask) never attends to pad tokens.
+                    pre_resp_mask = attn_all[r][:-resp_window].bool()  # True on real prompt tokens
+                    prompt_ids = input_ids_all[r][:-resp_window][pre_resp_mask].tolist()
+                    response_ids = resp.tolist()[:resp_len]
+                    rec["turns"].append({"turn": turn_i, "prompt_ids": prompt_ids,
+                                         "response_ids": response_ids})
+                    all_turn_rows.append({"traj_uid": tuid, "turn": turn_i,
+                                          "prompt_ids": prompt_ids, "response_ids": response_ids,
+                                          "response_length": resp_len})
+
+            n_questions += len(set(question_uids))
+
+        # ---- Stage A2: student own signals (one compute_analysis_signals per turn) ----
+        # Self-teacher 'none' reuses this same forward (sanity: teacher==student logprob).
+        for tr in all_turn_rows:
+            tuid = tr["traj_uid"]
+            rec = by_traj[tuid]
+            ttype = rec["task_type"]
+            s_fields = _student_fields(tr["prompt_ids"], tr["response_ids"])
+            sdata = _make_dataproto(s_fields, ttype, K, self.config.rollout.temperature)
+            s_out = self.actor_rollout_wg.compute_analysis_signals(sdata)
+            tr["student_out"] = {
+                "log_probs": s_out.batch["log_probs"][0, :tr["response_length"]],
+                "entropys": s_out.batch["entropys"][0, :tr["response_length"]],
+                "topk_indices": s_out.batch["topk_indices"][0, :tr["response_length"]],
+                "topk_logprobs": s_out.batch["topk_logprobs"][0, :tr["response_length"]],
+            }
+
+        # ---- Stage B: teacher scoring per (turn, condition) ----
+        rows = []
+        for tr in all_turn_rows:
+            tuid = tr["traj_uid"]
+            rec = by_traj[tuid]
+            ttype = rec["task_type"]
+            gt = rec["ground_truth"]
+            qid = rec["question_uid"]
+            L = tr["response_length"]
+            s_out = tr["student_out"]
+            s_idx = s_out["topk_indices"]
+            student_tokens = pack_student_tokens(
+                s_out["log_probs"], s_out["entropys"], s_out["topk_indices"],
+                s_out["topk_logprobs"], self.tokenizer,
+            )
+
+            conditions = {}
+            for cond in conds:
+                if cond not in applicable_conditions(ttype):
+                    continue
+                ref_uid, ref_correct, ref_text = None, None, None
+                ref_truncated = False
+                if cond in ("success_traj", "failure_traj"):
+                    want_correct = (cond == "success_traj")
+                    # pool = same-question trajectories (by_traj is keyed globally; filter to
+                    # this question's trajectories via question_uid). Each pool entry carries
+                    # the keys sample_ref_trajectory expects.
+                    pool = [
+                        {"traj_uid": tu, "correctness": v["correctness"],
+                         "student_full_traj": v["full_text"]}
+                        for tu, v in by_traj.items()
+                        if v["question_uid"] == qid
+                    ]
+                    ref = sample_ref_trajectory(tuid, pool, want_correct,
+                                                str(qid), tuid, cond, seed)
+                    if ref is None:
+                        conditions[cond] = {"defined": False}
+                        continue
+                    ref_uid = ref.get("traj_uid")
+                    ref_correct = bool(ref.get("correctness", 0))
+                    ref_text, ref_truncated = truncate_ref_text(ref.get("student_full_traj", ""))
+
+                # self-teacher 'none': reuse student signals, intersection = K (sanity)
+                if teacher_type == "self" and cond == "none":
+                    conditions[cond] = pack_condition(
+                        s_out["log_probs"], s_out["entropys"], s_out["topk_indices"],
+                        s_out["topk_logprobs"], s_out["topk_indices"], self.tokenizer, K,
+                        ref_traj_uid=None, ref_traj_correct=None, ref_traj_truncated=False,
+                    )
+                    continue
+
+                t_fields = build_teacher_input_for_condition(
+                    cond, ttype, gt, ref_text, tr["prompt_ids"], tr["response_ids"], self.tokenizer,
+                )
+                if t_fields is None:
+                    conditions[cond] = {"defined": False}
+                    continue
+                tdata = _make_dataproto(t_fields, ttype, K, self.config.rollout.temperature)
+                if teacher_type == "strong":
+                    t_out = self.ref_policy_wg.compute_analysis_signals(tdata)
+                else:
+                    t_out = self.actor_rollout_wg.compute_analysis_signals(tdata)
+                conditions[cond] = pack_condition(
+                    t_out.batch["log_probs"][0, :L], t_out.batch["entropys"][0, :L],
+                    t_out.batch["topk_indices"][0, :L], t_out.batch["topk_logprobs"][0, :L],
+                    s_idx[:L], self.tokenizer, K,
+                    ref_traj_uid=ref_uid, ref_traj_correct=ref_correct,
+                    ref_traj_truncated=ref_truncated,
+                )
+
+            rows.append(assemble_row(
+                task_type=ttype, question_uid=qid, traj_uid=tuid,
+                correctness=rec["correctness"], student_full_traj=rec["full_text"],
+                response_length=L, teacher_type=teacher_type,
+                student_tokens=student_tokens, conditions=conditions,
+                config_snapshot={"teacher_type": teacher_type, "privileged_context": conds,
+                                 "topk_k": K, "rollout_n": N, "seed": seed},
+                ground_truth=gt,
+            ))
+
+        priv_flags = ",".join(conds)
+        path = f"{out_dir}/{teacher_type}__{priv_flags}.parquet"
+        write_analysis_parquet(rows, path)
+        print(f"[analysis] wrote {len(rows)} turn-rows ({len(by_traj)} trajectories) -> {path}")
+
     def fit(self):
         """
         The training loop of PPO.
@@ -1247,6 +1521,13 @@ class RayPPOTrainer:
 
         # load checkpoint before doing anything
         self._load_checkpoint()
+
+        # analysis-only mode: capture student/teacher per-token signals and dump
+        # parquet, then exit (no validation, no training). Mirrors val_only's
+        # early-return pattern. Enabled via +analysis.enabled=true.
+        if self.config.get("analysis", {}).get("enabled", False):
+            self.run_analysis()
+            return
 
         # perform validation before training
         # currently, we only support validation using the reward_function.

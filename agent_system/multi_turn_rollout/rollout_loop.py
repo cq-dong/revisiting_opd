@@ -74,7 +74,12 @@ class TrajectoryCollector:
         data_source = gen_batch.non_tensor_batch['data_source'][item]
         apply_chat_template_kwargs = self.config.data.get("apply_chat_template_kwargs", {})
         task_type = gen_batch.non_tensor_batch.get("task_type", [None] * len(gen_batch.batch))[item]
-        
+        # Carry analysis-only question metadata through the rollout (set by
+        # RayPPOTrainer.run_analysis). Optional; absent during normal training.
+        analysis_gt = gen_batch.non_tensor_batch.get("__analysis_gt__", [None] * len(gen_batch.batch))[item]
+        analysis_qid = gen_batch.non_tensor_batch.get("__analysis_qid__", [None] * len(gen_batch.batch))[item]
+        analysis_ttype = gen_batch.non_tensor_batch.get("__analysis_ttype__", [None] * len(gen_batch.batch))[item]
+
         # Get observation components
         obs_texts = obs.get('text', None)
         obs_images = obs.get('image', None)
@@ -193,6 +198,9 @@ class TrajectoryCollector:
             'index': item,
             'data_source': data_source,
             'task_type': task_type,
+            '__analysis_gt__': analysis_gt,
+            '__analysis_qid__': analysis_qid,
+            '__analysis_ttype__': analysis_ttype,
         })
 
         if self.config.data.get('return_raw_chat', False):
