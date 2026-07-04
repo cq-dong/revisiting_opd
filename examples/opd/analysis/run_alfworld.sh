@@ -90,7 +90,7 @@ python3 -m verl.trainer.main_ppo_multitask \
     actor_rollout_ref.rollout.n=1 \
     actor_rollout_ref.ref.log_prob_micro_batch_size_per_gpu=4 \
     actor_rollout_ref.ref.fsdp_config.param_offload=True \
-    algorithm.use_kl_in_reward=False \
+    algorithm.use_kl_in_reward=${USE_KL:-$([ "${TEACHER_TYPE}" = "strong" ] && echo True || echo False)} \
     env.env_name=alfworld/AlfredTWEnv \
     env.seed=42 \
     env.max_steps=${MAX_STEPS} \
