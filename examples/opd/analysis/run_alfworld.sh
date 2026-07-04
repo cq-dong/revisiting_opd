@@ -20,6 +20,13 @@ exp_name='alfworld-analysis'
 
 export VLLM_ATTENTION_BACKEND=${VLLM_ATTENTION_BACKEND:-XFORMERS}
 
+# ALFWorld real game data root. The env config (config_tw.yaml) references
+# '$ALFWORLD_DATA/json_2.1.1/{train,valid_seen,valid_unseen}' and alfworld
+# expands it via os.path.expandvars at load time (alfred_tw_env.py). Must
+# point to a dir containing json_2.1.1/{train,...} and logic/{alfred.pddl,
+# alfred.twl2}. If unset, alfworld falls back to its default cache dir.
+export ALFWORLD_DATA=${ALFWORLD_DATA:-"${PWD}/data/alfworld_data"}
+
 STUDENT_MODEL=${STUDENT_MODEL:-"/path/to/Qwen2.5-7B-Instruct"}
 ALFWORLD_TEACHER=${ALFWORLD_TEACHER:-"/path/to/alfworld-teacher-gigpo-qwen2.5-7b"}
 ALFWORLD_DATA_ROOT=${ALFWORLD_DATA_ROOT:-"${PWD}/data/opd_alfworld"}
