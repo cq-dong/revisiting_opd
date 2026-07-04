@@ -1371,7 +1371,8 @@ class RayPPOTrainer:
                 # full trajectory text = decoded prompt+response of all turns concatenated
                 full_text_parts = []
                 for r in row_idxs:
-                    full_text_parts.append(self.tokenizer.decode(input_ids_all[r], skip_special_tokens=True))
+                    nonpad = attn_all[r].bool()
+                    full_text_parts.append(self.tokenizer.decode(input_ids_all[r][nonpad], skip_special_tokens=True))
                 full_text = "\n---turn---\n".join(full_text_parts)
 
                 rec = by_traj[tuid]
@@ -1382,8 +1383,14 @@ class RayPPOTrainer:
                 # each turn becomes a scoring unit
                 for turn_i, r in enumerate(row_idxs):
                     resp = responses_all[r]
-                    resp_len = int((attn_all[r][-resp.shape[0]:] > 0).sum().item())
-                    prompt_ids = input_ids_all[r][:-resp.shape[0]].tolist()
+                    resp_window = resp.shape[0]
+                    resp_len = int((attn_all[r][-resp_window:] > 0).sum().item())
+                    # verl uses LEFT padding, so input_ids[r] = [PAD...][prompt][response].
+                    # Strip the left padding from the prompt portion using attention_mask,
+                    # so the teacher forward (built via build_teacher_dataproto_fields with
+                    # all-ones attention_mask) never attends to pad tokens.
+                    pre_resp_mask = attn_all[r][:-resp_window].bool()  # True on real prompt tokens
+                    prompt_ids = input_ids_all[r][:-resp_window][pre_resp_mask].tolist()
                     response_ids = resp.tolist()[:resp_len]
                     rec["turns"].append({"turn": turn_i, "prompt_ids": prompt_ids,
                                          "response_ids": response_ids})
