@@ -458,6 +458,82 @@ class MultiTaskRefWorker(Worker):
         return output
 
     @register(dispatch_mode=Dispatch.DP_COMPUTE_PROTO)
+    def compute_analysis_signals(self, data: DataProto):
+        """Analysis forward (ref path / strong teacher). Captures entropy, topk_indices,
+        and topk_logprobs over the student response tokens — unlike
+        compute_ref_log_prob_with_logits which drops entropy. Per-task routing.
+
+        kl_topk_k passed via data.meta_info["kl_topk_k"].
+        Returns DataProto with keys: log_probs, entropys, topk_indices, topk_logprobs
+        (same contract as the actor path's compute_analysis_signals).
+        """
+        kl_topk_k = data.meta_info.get("kl_topk_k", 10)
+
+        # Extract task_type from batch
+        if 'task_type' not in data.non_tensor_batch:
+            raise ValueError("task_type not found in batch. Ensure MultiTaskRLHFDataset is used.")
+
+        task_types = data.non_tensor_batch['task_type']
+
+        # Verify all samples are from the same task
+        unique_tasks = set(task_types)
+        if len(unique_tasks) != 1:
+            raise ValueError(
+                f"Mixed task batch detected: {unique_tasks}. "
+                f"MultiTaskRefWorker requires sequential batching (one task per batch)."
+            )
+
+        task_name = list(unique_tasks)[0]
+
+        if task_name not in self.task_ref_models:
+            raise ValueError(
+                f"No ref model found for task '{task_name}'. "
+                f"Available tasks: {list(self.task_ref_models.keys())}"
+            )
+
+        # Route to the appropriate ref model
+        ref_policy = self.task_ref_models[task_name]
+
+        # Move data to device
+        data = data.to(get_torch_device().current_device())
+
+        # Configure computation parameters
+        micro_batch_size = self.config.ref.log_prob_micro_batch_size_per_gpu
+        data.meta_info["micro_batch_size"] = micro_batch_size
+        data.meta_info["temperature"] = self.config.rollout.temperature
+        data.meta_info["max_token_len"] = self.config.ref.log_prob_max_token_len_per_gpu
+        data.meta_info["use_dynamic_bsz"] = self.config.ref.log_prob_use_dynamic_bsz
+
+        select_keys = ["responses", "input_ids", "attention_mask", "position_ids"]
+
+        # Compute analysis signals using task-specific model
+        with self.ulysses_sharding_manager:
+            data = self.ulysses_sharding_manager.preprocess_data(data)
+            batch = data.select(batch_keys=select_keys).batch
+            micro_batches = batch.split(micro_batch_size)
+            mb_list = [{**mb.batch} if isinstance(mb, DataProto) else mb for mb in micro_batches]
+            log_probs, entropys, topk_indices, topk_logprobs = ref_policy.compute_analysis_signals(
+                micro_batches=mb_list, temperature=self.config.rollout.temperature, kl_topk_k=kl_topk_k
+            )
+            output_tensors = {
+                "log_probs": log_probs,
+                "entropys": entropys,
+                "topk_indices": topk_indices,
+                "topk_logprobs": topk_logprobs,
+            }
+            output = DataProto.from_dict(tensors=output_tensors)
+            output = self.ulysses_sharding_manager.postprocess_data(output)
+
+        output = output.to("cpu")
+
+        # Handle FSDP resharding
+        from verl.utils.fsdp_utils import fsdp_version
+        if self.world_size > 1 and fsdp_version(ref_policy.actor_module) == 1:
+            ref_policy.actor_module._handle.reshard(True)
+
+        return output
+
+    @register(dispatch_mode=Dispatch.DP_COMPUTE_PROTO)
     def compute_ref_log_prob_at_indices(self, data: DataProto):
         """Compute ref log prob by gathering logits at externally-provided top-k indices.
 
