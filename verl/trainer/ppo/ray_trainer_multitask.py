@@ -1405,7 +1405,7 @@ class RayPPOTrainer:
             rec = by_traj[tuid]
             ttype = rec["task_type"]
             s_fields = _student_fields(tr["prompt_ids"], tr["response_ids"])
-            sdata = _make_dataproto(s_fields, ttype, K, self.config.rollout.temperature)
+            sdata = _make_dataproto(s_fields, ttype, K, self.config.actor_rollout_ref.rollout.temperature)
             s_out = self.actor_rollout_wg.compute_analysis_signals(sdata)
             tr["student_out"] = {
                 "log_probs": s_out.batch["log_probs"][0, :tr["response_length"]],
@@ -1471,7 +1471,7 @@ class RayPPOTrainer:
                 if t_fields is None:
                     conditions[cond] = {"defined": False}
                     continue
-                tdata = _make_dataproto(t_fields, ttype, K, self.config.rollout.temperature)
+                tdata = _make_dataproto(t_fields, ttype, K, self.config.actor_rollout_ref.rollout.temperature)
                 if teacher_type == "strong":
                     t_out = self.ref_policy_wg.compute_analysis_signals(tdata)
                 else:
